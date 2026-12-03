@@ -71,20 +71,6 @@ python main.py --browser
 
 Sign in on Ranobes in the window that opens, then press Enter in PowerShell. Complete any browser verification in the same tab. The download resumes when the requested page opens. If the site leaves the tab on a separate confirmation screen, open the URL printed in PowerShell in that same tab. Keep the browser open until the EPUB is ready.
 
-
-### Lithium: EPUB Reader
-
-Personally, I prefer the [Lithium: EPUB Reader](https://play.google.com/store/apps/details?id=com.faultexception.reader) due to its simplicity and ease of use to read .epub files.
-
-<table>
-    <tr>
-        <td><img src = "images/Lithium/lithium_1.png" height = 400 width = 180 alt = "lithium_1"></td>
-        <td><img src = "images/Lithium/lithium_2.png" height = 400 width = 180 alt = "lithium_2"></td>
-        <td><img src = "images/Lithium/lithium_3.png" height = 400 width = 180 alt = "lithium_3"></td>
-        <td><img src = "images/Lithium/lithium_4.png" height = 400 width = 180 alt = "lithium_4"></td>
-    </tr>
-</table>
-
 ### Finally
 
 Feel free to open an issue if you face any bugs or have any suggestions.
