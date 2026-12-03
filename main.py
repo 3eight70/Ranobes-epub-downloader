@@ -29,6 +29,8 @@ except ImportError:
 
 
 HOSTS = {f"{prefix}ranobes.{tld}" for prefix in ("", "www.") for tld in ("net", "top", "com")}
+ENGLISH_HOSTS = ("ranobes.top", "ranobes.net")
+CHAPTER_BATCH_SIZE = 5
 NOVEL_PATH = re.compile(r"/(?:novels|ranobe)/(\d+)(?:-([^/]+))?\.html/?")
 CHAPTER_PATH = re.compile(r"/[^/]+-(\d+)/\d+\.html/?")
 LEGACY_RUSSIAN_CHAPTER = re.compile(r"/chapters/([^/]+)/\d+(?:-\d+)?\.html/?")
@@ -62,8 +64,12 @@ def ui(english, russian):
     return russian if UI_LANGUAGE == "ru" else english
 
 
+def domain(url):
+    return urlsplit(url).netloc.lower().removeprefix("www.")
+
+
 def site_host(url):
-    host = urlsplit(url).netloc.lower().removeprefix("www.")
+    host = domain(url)
     return "ranobes.net" if host == "ranobes.top" else host
 
 
@@ -87,6 +93,10 @@ def browser_check(response):
     )
 
 
+def mirror_refused(url, status):
+    return status == 403 and domain(url) in ENGLISH_HOSTS
+
+
 def input_url(value):
     value = value.strip().strip('<>"\'').replace("\\", "")
     if "://" not in value:
@@ -102,10 +112,7 @@ def input_url(value):
             "Enter a novel or chapter URL from ranobes.net, ranobes.top, or ranobes.com.",
             "Вставьте ссылку на роман или главу с ranobes.net, ranobes.top или ranobes.com.",
         ))
-    host = parts.netloc.lower()
-    if host.endswith(".top"):
-        host = "ranobes.net"
-    return urlunsplit(("https", host, parts.path, "", "")), match[1], chapter is not None
+    return urlunsplit(("https", parts.netloc.lower(), parts.path, "", "")), match[1], chapter is not None
 
 
 def retry_delay(value, attempt):
@@ -152,7 +159,7 @@ class Site:
             else:
                 status = response.status_code
                 reason = f"HTTP {status}"
-                if browser_check(response):
+                if not mirror_refused(url, status) and browser_check(response):
                     raise ScraperError(ui(
                         f"HTTP {status}: Ranobes requires browser verification. URL: {response.url}\n"
                         "Run again with --browser and the same source URL and EPUB options.",
@@ -178,11 +185,8 @@ class Site:
         raise ScraperError(f"{reason}: {url}")
 
     def page(self, url):
-        parts = urlsplit(url)
-        if parts.netloc.lower() in {"ranobes.top", "www.ranobes.top"}:
-            url = parts._replace(netloc="ranobes.net").geturl()
         response = self.get(url)
-        if urlsplit(response.url).hostname not in HOSTS or site_host(response.url) != site_host(url):
+        if domain(response.url) != domain(url):
             raise ScraperError(ui(f"Ranobes redirected to a different site: {response.url}",
                                   f"Ranobes перенаправил запрос на другой сайт: {response.url}"))
         return BeautifulSoup(response.content, "html.parser"), response.url
@@ -202,12 +206,13 @@ class BrowserSite(Site):
         self.browser_error = browser_error
 
     def fetch(self, url):
-        successful_documents = deque()
+        documents = deque()
         requested_path = urlsplit(url).path.rstrip("/")
 
         def remember(response):
-            if (not 200 <= response.status < 300 or urlsplit(response.url).hostname not in HOSTS
-                    or site_host(response.url) != site_host(url)):
+            if domain(response.url) != domain(url):
+                return
+            if not 200 <= response.status < 300 and not mirror_refused(url, response.status):
                 return
             request = response.request
             if not request.is_navigation_request() or request.frame != self.tab.main_frame:
@@ -215,7 +220,7 @@ class BrowserSite(Site):
             while request is not None:
                 address = urlsplit(request.url)
                 if address.hostname in HOSTS and address.path.rstrip("/") == requested_path:
-                    successful_documents.append(response)
+                    documents.append(response)
                     return
                 request = request.redirected_from
 
@@ -225,7 +230,8 @@ class BrowserSite(Site):
             if page is None:
                 raise ScraperError(ui(f"The browser did not receive a page: {url}", f"Браузер не получил страницу: {url}"))
             response = self.read_response(page)
-            if not browser_check(response) or urlsplit(response.url).hostname not in HOSTS:
+            if (domain(response.url) != domain(url) or mirror_refused(url, response.status_code)
+                    or not browser_check(response)):
                 return response
             print(ui(f"Download paused for Ranobes verification: {url}",
                      f"Загрузка приостановлена для проверки Ranobes: {url}"), flush=True)
@@ -236,13 +242,16 @@ class BrowserSite(Site):
                 flush=True,
             )
             while True:
-                if not successful_documents:
+                if not documents:
                     self.tab.wait_for_timeout(500)
                     continue
-                loaded = successful_documents.popleft()
+                loaded = documents.popleft()
                 if loaded is page:
                     continue
                 response = self.read_response(loaded)
+                if mirror_refused(url, response.status_code):
+                    self.last_request = time.monotonic()
+                    return response
                 if not browser_check(response):
                     self.last_request = time.monotonic()
                     print(ui("Page opened. Resuming download.", "Страница открылась. Продолжаю загрузку."), flush=True)
@@ -301,8 +310,8 @@ def account_signed_in(page):
 def browser_sign_in(site, home):
     page, _ = site.page(home)
     while not account_signed_in(page):
-        input(ui("Sign in to Ranobes in the open browser, then press Enter here. ",
-                 "Войдите в аккаунт Ranobes в открытом браузере, затем нажмите Enter здесь. "))
+        input(ui(f"Sign in to {domain(home)} in the open browser, then press Enter here. ",
+                 f"Войдите на {domain(home)} в открытом браузере, затем нажмите Enter здесь. "))
         page, _ = site.page(home)
     print(ui("Signed in to Ranobes.", "Вход в Ranobes подтверждён."))
 
@@ -340,8 +349,8 @@ def save_login(login, password, target=CREDENTIAL_TARGET):
         print(ui("Login saved in Windows Credential Manager.", "Данные входа сохранены в Диспетчере учётных данных Windows."))
 
 
-def prompt_login():
-    login = input(ui("Ranobes username: ", "Логин Ranobes: ")).strip()
+def prompt_login(host):
+    login = input(ui(f"{host} username: ", f"Логин {host}: ")).strip()
     with warnings.catch_warnings():
         warnings.simplefilter("error", GetPassWarning)
         try:
@@ -364,9 +373,9 @@ def sign_in(site, home, remember_login=False):
     if target.scheme != "https" or target.netloc.lower() not in HOSTS or target.netloc.lower() != urlsplit(base).netloc.lower():
         raise ScraperError(ui("The sign-in form points to a different site.", "Адрес формы входа отличается от адреса Ranobes."))
 
-    credential_target = f"Ranobes-Scraper:{site_host(base)}"
+    credential_target = f"Ranobes-Scraper:{domain(base)}"
     saved = None if remember_login else stored_login(credential_target)
-    login, password = saved if saved is not None else prompt_login()
+    login, password = saved if saved is not None else prompt_login(domain(base))
     data = {field["name"]: field.get("value", "") for field in form.select('input[type="hidden"][name]')}
     data.update(login_name=login, login_password=password)
     origin = urlunsplit((target.scheme, target.netloc, "", "", ""))
@@ -394,6 +403,45 @@ def sign_in(site, home, remember_login=False):
     print(ui("Signed in to Ranobes.", "Вход в Ranobes подтверждён."))
     if remember_login:
         save_login(login, password, credential_target)
+
+
+class BookSource:
+    def __init__(self, site, authenticate=None):
+        self.site = site
+        self.authenticate = authenticate
+        self.signed_in = set()
+        self.fallback_host = None
+
+    def load(self, url, read_page, position=1, cached=None):
+        if domain(url) not in ENGLISH_HOSTS:
+            return self.load_page(url, read_page, cached)
+
+        parts = urlsplit(url)._replace(scheme="https")
+        batch = (position - 1) // CHAPTER_BATCH_SIZE
+        preferred = self.fallback_host or ENGLISH_HOSTS[batch % len(ENGLISH_HOSTS)]
+        alternate = ENGLISH_HOSTS[1] if preferred == ENGLISH_HOSTS[0] else ENGLISH_HOSTS[0]
+        try:
+            return self.load_page(parts._replace(netloc=preferred).geturl(), read_page, cached)
+        except ScraperError as error:
+            try:
+                result = self.load_page(parts._replace(netloc=alternate).geturl(), read_page, cached)
+            except ScraperError as alternate_error:
+                raise ScraperError(f"{preferred}: {error}\n{alternate}: {alternate_error}") from alternate_error
+            self.fallback_host = alternate
+            print(ui(f"Switched to {alternate}. {preferred}: {error}",
+                     f"Переключаюсь на {alternate}. {preferred}: {error}"), file=sys.stderr, flush=True)
+            return result
+
+    def load_page(self, url, read_page, cached):
+        host = domain(url)
+        if self.authenticate is not None and host not in self.signed_in:
+            self.authenticate(urljoin(url, "/"))
+            self.signed_in.add(host)
+        page, base = cached if cached is not None and domain(cached[1]) == host else self.site.page(url)
+        if host in ENGLISH_HOSTS and CHAPTER_PATH.fullmatch(urlsplit(url).path) and chapter_key(url) != chapter_key(base):
+            raise ScraperError(ui(f"Expected the requested chapter: {url}. Received: {base}",
+                                  f"Вместо запрошенной главы {url} открылась страница {base}"))
+        return read_page(page, base)
 
 
 def text_of(element):
@@ -431,6 +479,19 @@ def first_chapter(page, base, novel_id):
             if address:
                 return address
     raise ScraperError(ui(f"No start-reading link on the novel page: {base}", f"На странице романа не найдена ссылка на первую главу: {base}"))
+
+
+def read_novel(page, base, novel_id, find_first):
+    heading = page.select_one("h1.title, h1")
+    if heading:
+        for label in heading.select(".subtitle, [hidden]"):
+            if label.parent is not None:
+                label.decompose()
+    title = text_of(heading)
+    if not title:
+        raise ScraperError(ui(f"Could not determine the novel's title: {base}", f"Не удалось определить название романа: {base}"))
+    first = first_chapter(page, base, novel_id) if find_first else None
+    return page, base, title, first
 
 
 def chapter_address(url, novel_id, novel_url=None):
@@ -526,7 +587,9 @@ def prepare_progress(database, selection, latest):
     ).fetchone()
     if previous_selection != selection:
         previous_url, _, previous_range = previous_selection.rpartition("#")
-        if not previous_url or f"{input_url(previous_url)[0]}#{previous_range}" != selection:
+        url, _, chapter_range = selection.rpartition("#")
+        if (not previous_url or previous_range != chapter_range or site_host(previous_url) != site_host(url)
+                or urlsplit(input_url(previous_url)[0]).path != urlsplit(url).path):
             raise ScraperError(ui(
                 "The saved download uses a different URL or chapter range. Choose another output with -o.",
                 "Сохранённый прогресс использует другую ссылку или диапазон. Выберите другой EPUB через -o.",
@@ -538,7 +601,7 @@ def has_chapter_source(database):
     return any(column[1] == "source_url" for column in database.execute("PRAGMA table_info(chapters)"))
 
 
-def download_chapters(database, site, address, novel_id, start, end, latest, first_page, novel_url=None):
+def download_chapters(database, source, address, novel_id, start, end, latest, first_page, novel_url=None):
     seen = set()
     position = 1
     last_chapter = None
@@ -555,18 +618,13 @@ def download_chapters(database, site, address, novel_id, start, end, latest, fir
         print(ui(f"Resuming at position {position}: {address}",
                  f"Продолжаю с позиции {position}: {address}"), flush=True)
 
-    while address and (end is None or position <= end):
-        if first_page is not None and address == first_page[0]:
-            _, page, final_url = first_page
-        else:
-            page, final_url = site.page(address)
+    def read_chapter(page, final_url):
         current = chapter_address(final_url, novel_id, novel_url)
         if not current:
             raise ScraperError(ui(f"Expected a chapter from the same novel: {final_url}", f"Ожидалась страница главы того же романа: {final_url}"))
         key = chapter_key(current)
         if key in seen:
             raise ScraperError(ui(f"The next-chapter link points to a chapter already read: {final_url}", f"Ссылка на следующую главу ведёт на уже прочитанную страницу: {final_url}"))
-        seen.add(key)
 
         heading = page.select_one("h1.title, #arrticle h1, #arrticle h2")
         body = page.select_one("#arrticle, #article.chapter-content, .chapter-content, .reading-content")
@@ -577,11 +635,11 @@ def download_chapters(database, site, address, novel_id, start, end, latest, fir
         title = text_of(heading).rstrip(" |")
         if not title or body is None:
             raise ScraperError(ui(f"Could not find the title or text for chapter position {position}: {final_url}", f"Не удалось извлечь заголовок или текст главы {position}: {final_url}"))
-        address = next_chapter(page, final_url, novel_id, novel_url) if end != position else None
-        if not address:
+        following = next_chapter(page, final_url, novel_id, novel_url) if end != position else None
+        if not following:
             if position < start or (end is not None and position < end):
                 raise ScraperError(ui(f"The chapter list ended at position {position}. Check the range.", f"Список глав закончился на позиции {position}. Проверьте диапазон."))
-            if end is None and latest and chapter_key(latest) not in seen:
+            if end is None and latest and chapter_key(latest) != key and chapter_key(latest) not in seen:
                 raise ScraperError(ui(f"Download stopped at position {position} before the latest chapter: {latest}", f"Загрузка остановилась на позиции {position} до последней главы. Ожидался адрес {latest}"))
 
         content = None
@@ -589,10 +647,16 @@ def download_chapters(database, site, address, novel_id, start, end, latest, fir
             content = clean_content(body)
             if not text_of(body):
                 raise ScraperError(ui(f"There is no text at chapter position {position}: {final_url}", f"На странице главы {position} нет текста: {final_url}"))
+        return current, key, following, title, content
+
+    while address and (end is None or position <= end):
+        cached = first_page[1:] if first_page is not None and address == first_page[0] else None
+        current, key, address, title, content = source.load(address, read_chapter, position, cached)
         database.execute(
             "INSERT INTO chapters (position, chapter_key, next_url, title, content, source_url) VALUES (?, ?, ?, ?, ?, ?)",
             (position, key, address, title, content, current),
         )
+        seen.add(key)
         if content is not None:
             print(f"{position}. {title}", flush=True)
         elif position % 25 == 0:
@@ -778,7 +842,7 @@ def read_progress(path):
     with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as database:
         saved = database.execute("SELECT selection FROM download WHERE id = 1").fetchone()
         links = database.execute(
-            "SELECT next_url FROM chapters ORDER BY position DESC LIMIT 2"
+            "SELECT position, next_url FROM chapters ORDER BY position DESC LIMIT 2"
         ).fetchall()
     match = re.fullmatch(r"(.+)#([1-9][0-9]*)-([1-9][0-9]*|end)", saved[0]) if saved else None
     if match is None:
@@ -787,14 +851,16 @@ def read_progress(path):
     target = input_url(url)
     checkpoint = None
     if links:
+        position, next_url = links[0]
         # With no next chapter, use the preceding row's link to find the novel page.
-        checkpoint = links[0][0] or (links[1][0] if len(links) > 1 else None)
-        if checkpoint:
-            checkpoint_url, checkpoint_id, is_chapter = input_url(checkpoint)
+        address = next_url or (links[1][1] if len(links) > 1 else None)
+        if address:
+            checkpoint_url, checkpoint_id, is_chapter = input_url(address)
             same_site = site_host(checkpoint_url) == site_host(target[0])
             legacy_transition = site_host(checkpoint_url) == "ranobes.com" and checkpoint_id.isdigit() != target[1].isdigit()
             if not (is_chapter and same_site and (checkpoint_id == target[1] or legacy_transition)):
                 raise ScraperError(ui(f"Invalid saved chapter link in {path.name}.", f"Некорректная ссылка на главу в файле {path.name}."))
+            checkpoint = address, position + 1 if next_url else position
     return target, int(start), None if end == "end" else int(end), checkpoint
 
 
@@ -899,20 +965,23 @@ def main(argv=None):
         if output is not None and output.suffix.lower() != ".epub":
             output = output.with_name(output.name + ".epub")
         with open_site(args.browser, args.delay) as site:
-            if args.login:
-                home = urljoin(target[0], "/")
+            def authenticate(home):
                 if args.browser:
                     browser_sign_in(site, home)
                 else:
                     sign_in(site, home, remember_login=args.save_login)
+
+            source = BookSource(site, authenticate if args.login else None)
             url, novel_id, from_chapter = target
+            lookup, position = checkpoint or (url, 1)
             language = book_language(url)
             first_page = None
             novel = url
             if from_chapter:
-                lookup = checkpoint or url
-                chapter_page, chapter_base = site.page(lookup)
-                novel = chapter_novel(chapter_page, chapter_base, novel_id)
+                def read_start(page, base):
+                    return page, base, chapter_novel(page, base, novel_id)
+
+                chapter_page, chapter_base, novel = source.load(lookup, read_start, position)
                 if after_epub:
                     following = next_chapter(chapter_page, chapter_base, novel_id, novel)
                     if following is None:
@@ -923,24 +992,17 @@ def main(argv=None):
                     url = input_url(following)[0]
                 else:
                     first_page = lookup, chapter_page, chapter_base
-            page, base = site.page(novel)
-            first = url if from_chapter else None
-            if not from_chapter and checkpoint is None:
-                first = first_chapter(page, base, novel_id)
+            page, base, title, first = source.load(
+                novel, lambda page, base: read_novel(page, base, novel_id, not from_chapter and checkpoint is None), position
+            )
+            if from_chapter:
+                first = url
             latest = None
             if end is None:
                 for link in page.select(".r-fullstory-chapters a[href]"):
                     latest = chapter_address(urljoin(base, link["href"]), novel_id, base)
                     if latest:
                         break
-            heading = page.select_one("h1.title, h1")
-            if heading:
-                for label in heading.select(".subtitle, [hidden]"):
-                    if label.parent is not None:
-                        label.decompose()
-            title = text_of(heading)
-            if not title:
-                raise ScraperError(ui(f"Could not determine the novel's title: {base}", f"Не удалось определить название романа: {base}"))
             print(title)
             output = output or EPUB_DIRECTORY / default_filename(title, start, end, url if from_chapter else None)
             if output.parent.resolve() == EPUB_DIRECTORY:
@@ -976,7 +1038,7 @@ def main(argv=None):
                         progress = legacy_progress
             with closing(sqlite3.connect(progress, isolation_level=None)) as database:
                 latest = prepare_progress(database, selection, latest)
-                last_chapter = download_chapters(database, site, first, novel_id, start, end, latest, first_page, base)
+                last_chapter = download_chapters(database, source, first, novel_id, start, end, latest, first_page, base)
                 if selected is not None and args.output is None:
                     chapters = downloaded_range(database)
                     if chapters:

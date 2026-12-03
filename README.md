@@ -1,6 +1,6 @@
 # Ranobes Scraper
 
-This Python script downloads chapters from [Ranobes in English](https://ranobes.net/) and [Ranobes in Russian](https://ranobes.com/) and saves them in an EPUB file. Older `ranobes.top` links are opened on `ranobes.net`.
+This Python script downloads chapters from [Ranobes in English](https://ranobes.net/) and [Ranobes in Russian](https://ranobes.com/) and saves them in an EPUB file. For English books, it requests five chapters from `ranobes.top`, then five from `ranobes.net`, and repeats. If a chapter is unavailable on one domain, including when it returns HTTP 403, the script tries the same path on the other and continues there if it works. This also applies in browser mode.
 
 ### Features
 
@@ -31,7 +31,7 @@ Use `--lang en` or `--lang ru` to skip the language prompt. The terminal languag
 
 A novel URL downloads the whole book. A chapter URL starts with that chapter and continues to the end. By default, EPUBs and new progress files are saved in the project's `epub/` folder, which is created automatically and ignored by Git. A chapter URL adds the starting chapter ID to the filename.
 
-On Windows, run `python main.py --save-login` and enter your credentials at the prompts. After a successful sign-in, the script saves them in Windows Credential Manager. Subsequent runs with `python main.py` reuse the saved credentials for the selected site. Use `--save-login` again to update them. To remove a saved login, delete its entry (`Ranobes-Scraper:ranobes.net` or `Ranobes-Scraper:ranobes.com`) under Generic Credentials in Windows Credential Manager. Browser mode uses manual sign-in.
+On Windows, run `python main.py --save-login` and enter your credentials at the prompts. After a successful sign-in, the script saves them in Windows Credential Manager. Subsequent runs with `python main.py` reuse the saved credentials for each domain. The first request to each domain can prompt for sign-in. Use `--save-login` again to update the credentials. To remove a saved login, delete its entry (`Ranobes-Scraper:ranobes.top`, `Ranobes-Scraper:ranobes.net`, or `Ranobes-Scraper:ranobes.com`) under Generic Credentials in Windows Credential Manager. Browser mode uses manual sign-in.
 
 For public novels, you can start in guest mode.
 
@@ -47,7 +47,7 @@ python main.py "https://ranobes.net/novels/123-name.html" --start 1 --end 3 -o "
 
 For a faster start, paste a chapter URL to skip earlier chapters. `--delay 1.5` sets the interval between requests to 1.5 seconds. The default is 3 seconds. On `HTTP 429`, the script follows the server's `Retry-After` header when present.
 
-When downloading to the end, the script checks that it reached the latest chapter shown on the novel page, when that information is available. If a chapter fails, the script prints the URL and stops. It writes the EPUB once the selected chapters are complete.
+When downloading to the end, the script checks that it reached the latest chapter shown on the novel page, when that information is available. If no source can provide a chapter, the script prints the error and stops. It writes the EPUB once the selected chapters are complete.
 
 ### Browser checks and resuming
 
