@@ -1,0 +1,5 @@
+beautifulsoup4
+EbookLib
+requests
+playwright
+pywin32-ctypes; sys_platform == "win32"
