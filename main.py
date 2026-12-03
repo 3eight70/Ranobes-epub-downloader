@@ -58,6 +58,11 @@ BROWSER_CHECK = re.compile(
     re.I,
 )
 LOGIN_FORM = 'form.login_form:has(input[name="login_password"])'
+SESSION_HEADERS = {
+    "User-Agent": "Mozilla/5.0",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
+}
 UI_LANGUAGE = "en"
 
 
@@ -347,7 +352,7 @@ def open_ssh_tunnel(destination):
 def open_site(use_browser, interval, proxy=None):
     if not use_browser:
         with requests.Session() as session:
-            session.headers["User-Agent"] = "Mozilla/5.0"
+            session.headers.update(SESSION_HEADERS)
             if proxy is not None:
                 session.trust_env = False
                 session.proxies.update(http=f"socks5h://{proxy}", https=f"socks5h://{proxy}")
@@ -396,6 +401,7 @@ def browser_sign_in(site, home):
 
 
 CREDENTIAL_TARGET = "Ranobes-Scraper:ranobes.net"
+LEGACY_TOP_CREDENTIAL_TARGET = "Ranobes-Scraper:ranobes.top"
 
 
 def stored_login(target=CREDENTIAL_TARGET):
@@ -424,8 +430,9 @@ def save_login(login, password, target=CREDENTIAL_TARGET):
     except pywintypes.error:
         print(ui("Could not save the login in Windows Credential Manager.",
                  "Не удалось сохранить данные входа в Диспетчере учётных данных Windows."), file=sys.stderr)
-    else:
-        print(ui("Login saved in Windows Credential Manager.", "Данные входа сохранены в Диспетчере учётных данных Windows."))
+        return False
+    print(ui("Login saved in Windows Credential Manager.", "Данные входа сохранены в Диспетчере учётных данных Windows."))
+    return True
 
 
 def prompt_login(host):
@@ -442,7 +449,32 @@ def prompt_login(host):
     return login, password
 
 
-def sign_in(site, home, remember_login=False):
+class LoginCredentials:
+    def __init__(self, url, remember_login):
+        host = site_host(url)
+        self.target = f"Ranobes-Scraper:{host}"
+        self.label = " / ".join(ENGLISH_HOSTS) if self.target == CREDENTIAL_TARGET else host
+        self.needs_save = remember_login
+        self.from_storage = False
+        self.pair = None
+
+    def get(self):
+        if self.pair is None:
+            saved = None
+            if not self.needs_save:
+                saved = stored_login(self.target)
+                if saved is None and self.target == CREDENTIAL_TARGET:
+                    saved = stored_login(LEGACY_TOP_CREDENTIAL_TARGET)
+            self.from_storage = saved is not None
+            self.pair = saved if self.from_storage else prompt_login(self.label)
+        return self.pair
+
+    def save(self):
+        if self.needs_save and save_login(*self.pair, self.target):
+            self.needs_save = False
+
+
+def sign_in(site, home, credentials):
     page, base = site.page(home)
     form = page.select_one(LOGIN_FORM)
     if form is None or form.get("method", "").lower() != "post":
@@ -452,9 +484,7 @@ def sign_in(site, home, remember_login=False):
     if target.scheme != "https" or target.netloc.lower() not in HOSTS or target.netloc.lower() != urlsplit(base).netloc.lower():
         raise ScraperError(ui("The sign-in form points to a different site.", "Адрес формы входа отличается от адреса Ranobes."))
 
-    credential_target = f"Ranobes-Scraper:{domain(base)}"
-    saved = None if remember_login else stored_login(credential_target)
-    login, password = saved if saved is not None else prompt_login(domain(base))
+    login, password = credentials.get()
     data = {field["name"]: field.get("value", "") for field in form.select('input[type="hidden"][name]')}
     data.update(login_name=login, login_password=password)
     origin = urlunsplit((target.scheme, target.netloc, "", "", ""))
@@ -478,14 +508,13 @@ def sign_in(site, home, remember_login=False):
     site.last_request = time.monotonic()
     account, _ = site.page(base)
     if not account_signed_in(account):
-        if saved is not None:
+        if credentials.from_storage:
             raise ScraperError(ui("Ranobes did not accept the saved login. Run again with --save-login.",
                                   "Ranobes не подтвердил сохранённый вход. Повторите запуск с --save-login."))
         raise ScraperError(ui("Ranobes did not confirm sign-in. Check your username and password in a browser.",
                               "Ranobes не подтвердил вход. Проверьте логин и пароль в браузере."))
     print(ui("Signed in to Ranobes.", "Вход в Ranobes подтверждён."))
-    if remember_login:
-        save_login(login, password, credential_target)
+    credentials.save()
 
 
 class BookSource:
@@ -1052,11 +1081,13 @@ def main(argv=None):
             raise ScraperError(ui('Install SOCKS support with python -m pip install "requests[socks]".',
                                   'Установите поддержку SOCKS командой python -m pip install "requests[socks]".'))
         with open_ssh_tunnel(args.ssh) as proxy, open_site(args.browser, args.delay, proxy) as site:
+            credentials = LoginCredentials(target[0], args.save_login)
+
             def authenticate(home):
                 if args.browser:
                     browser_sign_in(site, home)
                 else:
-                    sign_in(site, home, remember_login=args.save_login)
+                    sign_in(site, home, credentials)
 
             source = BookSource(site, authenticate if args.login else None)
             url, novel_id, from_chapter = target

@@ -31,7 +31,11 @@ Use `--lang en` or `--lang ru` to skip the language prompt. The terminal languag
 
 A novel URL downloads the whole book. A chapter URL starts with that chapter and continues to the end. By default, EPUBs and new progress files are saved in the project's `epub/` folder, which is created automatically and ignored by Git. A chapter URL adds the starting chapter ID to the filename.
 
-On Windows, run `python main.py --save-login` and enter your credentials at the prompts. After a successful sign-in, the script saves them in Windows Credential Manager. Subsequent runs with `python main.py` reuse the saved credentials for each domain. The first request to each domain can prompt for sign-in. Use `--save-login` again to update the credentials. To remove a saved login, delete its entry (`Ranobes-Scraper:ranobes.top`, `Ranobes-Scraper:ranobes.net`, or `Ranobes-Scraper:ranobes.com`) under Generic Credentials in Windows Credential Manager. Browser mode uses manual sign-in.
+In direct sign-in mode, `ranobes.top` and `ranobes.net` use the same credentials. The script asks for them once and signs in to each domain as needed. `ranobes.com` uses its own credentials.
+
+On Windows, run `python main.py --save-login` to save a login in Windows Credential Manager after a successful sign-in. Both English domains use `Ranobes-Scraper:ranobes.net`. If that entry is missing, the script also checks for an older `Ranobes-Scraper:ranobes.top` entry. The Russian domain uses `Ranobes-Scraper:ranobes.com`. To update your login, run `--save-login` again. To remove it, delete the corresponding entries under Generic Credentials. Browser mode uses manual sign-in.
+
+Direct requests advertise HTML support and Russian and English language preferences. The HTTP session manages cookies returned by each domain. In browser mode, the browser provides its own request headers and cookies.
 
 For public novels, you can start in guest mode.
 
