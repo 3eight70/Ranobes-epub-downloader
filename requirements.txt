@@ -1,5 +1,5 @@
 beautifulsoup4
 EbookLib
-requests
+requests[socks]
 playwright
 pywin32-ctypes; sys_platform == "win32"

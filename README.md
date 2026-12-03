@@ -45,7 +45,7 @@ You can pass the URL and output path on the command line. Supply `--start` and `
 python main.py "https://ranobes.net/novels/123-name.html" --start 1 --end 3 -o "Novel.epub"
 ```
 
-For a faster start, paste a chapter URL to skip earlier chapters. `--delay 1.5` sets the interval between requests to 1.5 seconds. The default is 3 seconds. On `HTTP 429`, the script follows the server's `Retry-After` header when present.
+For a faster start, paste a chapter URL to skip earlier chapters. `--delay 1.5` sets the interval between requests to 1.5 seconds. The default is 3 seconds. When a server returns `Retry-After` with HTTP 403, 429, or a retryable server error, the script pauses requests to that domain for the indicated time during the current run. For delays over 60 seconds, it tries the other English domain immediately when available. If no source can provide the chapter, the download stops and keeps its progress.
 
 When downloading to the end, the script checks that it reached the latest chapter shown on the novel page, when that information is available. If no source can provide a chapter, the script prints the error and stops. It writes the EPUB once the selected chapters are complete.
 
@@ -70,6 +70,17 @@ python main.py --browser
 ```
 
 Sign in on Ranobes in the window that opens, then press Enter in PowerShell. Complete any browser verification in the same tab. The download resumes when the requested page opens. If the site leaves the tab on a separate confirmation screen, open the URL printed in PowerShell in that same tab. Keep the browser open until the EPUB is ready.
+
+### Downloading through SSH
+
+Pass `--ssh` to download through an SSH server you can access. The script starts a local SOCKS tunnel with OpenSSH, sends the Ranobes requests through it, and saves the EPUB and progress locally.
+
+```powershell
+python -m pip install -r requirements.txt
+python main.py --ssh user@example.com --guest
+```
+
+OpenSSH uses your usual SSH keys, agent, or interactive login. You can also pass an alias from your SSH configuration or an address such as `ssh://user@example.com:2222`. The server must allow SSH TCP forwarding. Add `--browser` to send the browser session through the same tunnel. Ranobes sign-in, request delays, and `Retry-After` handling work as usual.
 
 ### Finally
 

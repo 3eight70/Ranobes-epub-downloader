@@ -1,6 +1,8 @@
 import argparse
 import re
+import socket
 import sqlite3
+import subprocess
 import sys
 import time
 import warnings
@@ -10,7 +12,8 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from getpass import GetPassWarning, getpass
 from html import escape
-from math import isfinite
+from importlib.util import find_spec
+from math import ceil, isfinite
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import NamedTuple
@@ -35,6 +38,7 @@ NOVEL_PATH = re.compile(r"/(?:novels|ranobe)/(\d+)(?:-([^/]+))?\.html/?")
 CHAPTER_PATH = re.compile(r"/[^/]+-(\d+)/\d+\.html/?")
 LEGACY_RUSSIAN_CHAPTER = re.compile(r"/chapters/([^/]+)/\d+(?:-\d+)?\.html/?")
 DEFAULT_DELAY = 3.0
+SSH_STARTUP_TIMEOUT = 120
 EPUB_DIRECTORY = Path(__file__).resolve().parent / "epub"
 PROGRESS_SUFFIX = ".progress.sqlite3"
 CONTINUATION_SUFFIX = " - продолжение"
@@ -45,6 +49,7 @@ CHAPTER_LABEL = re.compile(
 )
 LAST_CHAPTER_SOURCE_ID = "ranobes-last-chapter"
 RETRYABLE = {429, 500, 502, 503, 504}
+RETRY_AFTER_STATUSES = RETRYABLE | {403}
 BROWSER_CHECK = re.compile(
     r"<(?:title|h[12])\b[^>]*>\s*(?:Just a moment|(?:Human|Browser) verification|"
     r"(?:Please )?Verify (?:that )?you are (?:a )?human|Security (?:check|verification)|CAPTCHA|"
@@ -115,18 +120,26 @@ def input_url(value):
     return urlunsplit(("https", parts.netloc.lower(), parts.path, "", "")), match[1], chapter is not None
 
 
-def retry_delay(value, attempt):
-    if not value:
-        return 2 ** attempt
+def response_retry_delay(response):
+    value = response.headers.get("Retry-After", "").strip()
+    if not value or response.status_code not in RETRY_AFTER_STATUSES:
+        return None
     try:
         if value.isascii() and value.isdecimal():
-            return int(value)
+            delay = float(value)
+            return delay if isfinite(delay) else None
         date = parsedate_to_datetime(value)
         if date.tzinfo is None:
             date = date.replace(tzinfo=timezone.utc)
         return max(0, (date - datetime.now(timezone.utc)).total_seconds())
     except (ValueError, OverflowError):
-        return 2 ** attempt
+        return None
+
+
+def retry_after_error(url, delay, reason="Retry-After"):
+    seconds = ceil(delay)
+    return ScraperError(ui(f"{reason}: server asks to retry in {seconds}s. URL: {url}",
+                           f"{reason}: сервер просит повторить через {seconds} с. Адрес: {url}"))
 
 
 class Site:
@@ -134,6 +147,19 @@ class Site:
         self.session = session
         self.interval = interval
         self.last_request = float("-inf")
+        self.retry_until = {}
+
+    def check_retry_after(self, url):
+        remaining = self.retry_until.get(domain(url), 0) - time.monotonic()
+        if remaining > 0:
+            raise retry_after_error(url, remaining)
+
+    def remember_retry_after(self, response):
+        delay = response_retry_delay(response)
+        if delay is not None and delay > 0:
+            host = domain(response.url)
+            self.retry_until[host] = max(self.retry_until.get(host, 0), time.monotonic() + delay)
+        return delay
 
     def wait_for_request(self):
         wait = self.interval - (time.monotonic() - self.last_request)
@@ -145,6 +171,7 @@ class Site:
         return self.session.get(url, timeout=(10, 30))
 
     def get(self, url):
+        self.check_retry_after(url)
         for attempt in range(1, 4):
             self.wait_for_request()
             delay = 2 ** attempt
@@ -159,7 +186,10 @@ class Site:
             else:
                 status = response.status_code
                 reason = f"HTTP {status}"
-                if not mirror_refused(url, status) and browser_check(response):
+                server_delay = self.remember_retry_after(response)
+                if server_delay is not None and (status == 403 or server_delay > 60 or attempt == 3):
+                    raise retry_after_error(response.url, server_delay, reason)
+                if server_delay is None and not mirror_refused(url, status) and browser_check(response):
                     raise ScraperError(ui(
                         f"HTTP {status}: Ranobes requires browser verification. URL: {response.url}\n"
                         "Run again with --browser and the same source URL and EPUB options.",
@@ -174,10 +204,8 @@ class Site:
                     raise ScraperError(f"{reason}: {detail}. {response.url}")
                 if status not in RETRYABLE:
                     raise ScraperError(f"{reason}: {response.url}")
-                delay = retry_delay(response.headers.get("Retry-After"), attempt)
-                if delay > 60:
-                    raise ScraperError(ui(f"{reason}: server asks to retry in {delay:.0f}s. URL: {response.url}",
-                                          f"{reason}: сервер просит повторить через {delay:.0f} с. Адрес: {response.url}"))
+                if server_delay is not None:
+                    delay = server_delay
             if attempt < 3:
                 wait = max(delay, self.interval - (time.monotonic() - self.last_request))
                 print(ui(f"{reason}. Retrying in {wait:.1f}s: {url}", f"{reason}. Повтор через {wait:.1f} с: {url}"), file=sys.stderr)
@@ -212,7 +240,7 @@ class BrowserSite(Site):
         def remember(response):
             if domain(response.url) != domain(url):
                 return
-            if not 200 <= response.status < 300 and not mirror_refused(url, response.status):
+            if not 200 <= response.status < 300 and response.status not in RETRY_AFTER_STATUSES:
                 return
             request = response.request
             if not request.is_navigation_request() or request.frame != self.tab.main_frame:
@@ -231,7 +259,7 @@ class BrowserSite(Site):
                 raise ScraperError(ui(f"The browser did not receive a page: {url}", f"Браузер не получил страницу: {url}"))
             response = self.read_response(page)
             if (domain(response.url) != domain(url) or mirror_refused(url, response.status_code)
-                    or not browser_check(response)):
+                    or response_retry_delay(response) is not None or not browser_check(response)):
                 return response
             print(ui(f"Download paused for Ranobes verification: {url}",
                      f"Загрузка приостановлена для проверки Ranobes: {url}"), flush=True)
@@ -249,10 +277,10 @@ class BrowserSite(Site):
                 if loaded is page:
                     continue
                 response = self.read_response(loaded)
-                if mirror_refused(url, response.status_code):
+                if mirror_refused(url, response.status_code) or response_retry_delay(response) is not None:
                     self.last_request = time.monotonic()
                     return response
-                if not browser_check(response):
+                if response.status_code < 300 and not browser_check(response):
                     self.last_request = time.monotonic()
                     print(ui("Page opened. Resuming download.", "Страница открылась. Продолжаю загрузку."), flush=True)
                     return response
@@ -269,10 +297,60 @@ class BrowserSite(Site):
 
 
 @contextmanager
-def open_site(use_browser, interval):
+def open_ssh_tunnel(destination):
+    if destination is None:
+        yield None
+        return
+
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        address = listener.getsockname()
+    proxy = f"{address[0]}:{address[1]}"
+    print(ui(f"Connecting to SSH server {destination}.", f"Подключаюсь к SSH-серверу {destination}."), flush=True)
+    try:
+        process = subprocess.Popen([
+            "ssh", "-N", "-T", "-D", proxy,
+            "-o", "ExitOnForwardFailure=yes", "-o", "ConnectTimeout=15",
+            "-o", "ControlPath=none", "-o", "ForkAfterAuthentication=no", "--", destination,
+        ])
+    except FileNotFoundError as error:
+        raise ScraperError(ui("OpenSSH client not found. Make sure ssh is on PATH.",
+                              "Клиент OpenSSH не найден. Убедитесь, что ssh доступен через PATH.")) from error
+
+    try:
+        deadline = time.monotonic() + SSH_STARTUP_TIMEOUT
+        while time.monotonic() < deadline:
+            exit_code = process.poll()
+            if exit_code is not None:
+                raise ScraperError(ui(f"SSH exited with code {exit_code} before the tunnel was ready.",
+                                      f"SSH завершился с кодом {exit_code} до открытия туннеля."))
+            try:
+                with socket.create_connection(address, timeout=0.25):
+                    break
+            except OSError:
+                time.sleep(0.1)
+        else:
+            raise ScraperError(ui(f"SSH tunnel did not open within {SSH_STARTUP_TIMEOUT} seconds.",
+                                  f"SSH-туннель не открылся за {SSH_STARTUP_TIMEOUT} с."))
+        yield proxy
+    finally:
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+
+
+@contextmanager
+def open_site(use_browser, interval, proxy=None):
     if not use_browser:
         with requests.Session() as session:
             session.headers["User-Agent"] = "Mozilla/5.0"
+            if proxy is not None:
+                session.trust_env = False
+                session.proxies.update(http=f"socks5h://{proxy}", https=f"socks5h://{proxy}")
             yield Site(session, interval)
         return
 
@@ -283,9 +361,10 @@ def open_site(use_browser, interval):
                               "Для --browser установите Playwright командой python -m pip install playwright.")) from error
     try:
         with sync_playwright() as playwright:
+            browser_proxy = {"server": f"socks5://{proxy}"} if proxy is not None else None
             for channel in ("msedge", "chrome"):
                 try:
-                    browser = playwright.chromium.launch(channel=channel, headless=False)
+                    browser = playwright.chromium.launch(channel=channel, headless=False, proxy=browser_proxy)
                     break
                 except BrowserError:
                     continue
@@ -379,6 +458,7 @@ def sign_in(site, home, remember_login=False):
     data = {field["name"]: field.get("value", "") for field in form.select('input[type="hidden"][name]')}
     data.update(login_name=login, login_password=password)
     origin = urlunsplit((target.scheme, target.netloc, "", "", ""))
+    site.check_retry_after(action)
     try:
         response = site.session.post(
             action, data=data, headers={"Origin": origin, "Referer": base},
@@ -386,6 +466,9 @@ def sign_in(site, home, remember_login=False):
         )
     except requests.RequestException as error:
         raise ScraperError(ui("Could not submit the Ranobes sign-in form.", "Не удалось отправить форму входа Ranobes.")) from error
+    delay = site.remember_retry_after(response)
+    if delay is not None:
+        raise retry_after_error(response.url, delay, f"HTTP {response.status_code}")
     if browser_check(response):
         raise ScraperError(ui("Ranobes requires verification during sign-in. Run again with --browser.",
                               "Ranobes запросил проверку при входе. Повторите запуск с --browser."))
@@ -912,6 +995,7 @@ def main(argv=None):
     parser.add_argument("-o", "--output", type=Path, help="output EPUB path")
     parser.add_argument("--delay", type=float, default=DEFAULT_DELAY, help="seconds between requests (default: 3)")
     parser.add_argument("--browser", action="store_true", help="open a browser for manual sign-in and site checks")
+    parser.add_argument("--ssh", metavar="DESTINATION", help="download via SSH (user@host, ssh://user@host:port, or an SSH config alias)")
     parser.add_argument("--save-login", action="store_true", help="enter and save your credentials in Windows")
     auth = parser.add_mutually_exclusive_group()
     auth.add_argument("--login", dest="login", action="store_true", default=True, help="sign in to Ranobes (default)")
@@ -964,7 +1048,10 @@ def main(argv=None):
             raise ScraperError(ui("The range must satisfy 1 ≤ start ≤ end.", "Нужен диапазон 1 ≤ начальная позиция ≤ конечная позиция."))
         if output is not None and output.suffix.lower() != ".epub":
             output = output.with_name(output.name + ".epub")
-        with open_site(args.browser, args.delay) as site:
+        if args.ssh is not None and not args.browser and find_spec("socks") is None:
+            raise ScraperError(ui('Install SOCKS support with python -m pip install "requests[socks]".',
+                                  'Установите поддержку SOCKS командой python -m pip install "requests[socks]".'))
+        with open_ssh_tunnel(args.ssh) as proxy, open_site(args.browser, args.delay, proxy) as site:
             def authenticate(home):
                 if args.browser:
                     browser_sign_in(site, home)
