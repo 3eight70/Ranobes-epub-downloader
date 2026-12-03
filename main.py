@@ -33,6 +33,7 @@ NOVEL_PATH = re.compile(r"/(?:novels|ranobe)/(\d+)(?:-([^/]+))?\.html/?")
 CHAPTER_PATH = re.compile(r"/[^/]+-(\d+)/\d+\.html/?")
 LEGACY_RUSSIAN_CHAPTER = re.compile(r"/chapters/([^/]+)/\d+(?:-\d+)?\.html/?")
 DEFAULT_DELAY = 3.0
+EPUB_DIRECTORY = Path(__file__).resolve().parent / "epub"
 PROGRESS_SUFFIX = ".progress.sqlite3"
 CONTINUATION_SUFFIX = " - продолжение"
 CHAPTER_LABEL = re.compile(
@@ -646,15 +647,14 @@ def save_book(book, output, reading_order):
 
 
 def select_resume_file(progress_only=False):
-    folder = Path.cwd()
+    folders = dict.fromkeys((EPUB_DIRECTORY, EPUB_DIRECTORY.parent, Path.cwd()))
     suffixes = (".epub" + PROGRESS_SUFFIX,) if progress_only else (".epub", ".epub" + PROGRESS_SUFFIX)
-    files = sorted(
-        (
-            path for path in folder.iterdir()
-            if path.is_file() and path.name.lower().endswith(suffixes)
-        ),
-        key=lambda path: path.name.casefold(),
-    )
+    files = [
+        path
+        for folder in folders if folder.is_dir()
+        for path in sorted(folder.iterdir(), key=lambda item: item.name.casefold())
+        if path.is_file() and path.name.lower().endswith(suffixes)
+    ]
     labels = []
     for path in files:
         if path.name.lower().endswith(PROGRESS_SUFFIX):
@@ -669,13 +669,16 @@ def select_resume_file(progress_only=False):
                 label += f" ({chapters})"
         else:
             label = path.name
+        if path.parent == EPUB_DIRECTORY:
+            label = f"epub/{label}"
         labels.append(label)
     while True:
         if files:
             print(ui("Select a saved download:" if progress_only else "Select a file to continue:",
                      "Выберите сохранение:" if progress_only else "Выберите файл для продолжения:"))
         else:
-            print(ui("No matching files in the current folder.", "В текущей папке нет подходящих файлов."))
+            print(ui("No matching files in epub/ or the project or current folder.",
+                     "Подходящих файлов нет в epub/, папке проекта или текущей папке."))
         for number, label in enumerate(labels, 1):
             print(f"{number}. {label}")
         choice = input(ui("Number, file path, or Enter to go back: ",
@@ -751,9 +754,11 @@ def export_saved_book(path, output=None):
         stem = Path(path.name[:-len(PROGRESS_SUFFIX)]).stem
         if output is None:
             partial = ui("partial", "черновик")
-            output = path.with_name(f"{stem} - {partial} ({chapters}).epub")
+            output = EPUB_DIRECTORY / f"{stem} - {partial} ({chapters}).epub"
         elif output.suffix.lower() != ".epub":
             output = output.with_name(output.name + ".epub")
+        if output.parent.resolve() == EPUB_DIRECTORY:
+            EPUB_DIRECTORY.mkdir(exist_ok=True)
         if output.exists():
             raise ScraperError(ui(f"File already exists: {output.resolve()}", f"Файл уже существует: {output.resolve()}"))
         book = epub.EpubBook()
@@ -882,12 +887,12 @@ def main(argv=None):
                 raise ScraperError(ui("Use the original chapter range for this saved download.", "Для выбранного сохранения используйте его исходный диапазон глав."))
             if output is not None and output.resolve() != resumed_output.resolve():
                 raise ScraperError(ui("Use the original EPUB output path for this saved download.", "Для выбранного сохранения используйте его исходный путь EPUB."))
-            output = resumed_output
+            output = output or EPUB_DIRECTORY / resumed_output.name
         elif selected is not None:
             target = epub_last_chapter(selected)
             after_epub = True
             if output is None:
-                output = selected.with_name(f"{selected.stem}{CONTINUATION_SUFFIX}.epub")
+                output = EPUB_DIRECTORY / f"{selected.stem}{CONTINUATION_SUFFIX}.epub"
 
         if start < 1 or (end is not None and end < start):
             raise ScraperError(ui("The range must satisfy 1 ≤ start ≤ end.", "Нужен диапазон 1 ≤ начальная позиция ≤ конечная позиция."))
@@ -937,7 +942,9 @@ def main(argv=None):
             if not title:
                 raise ScraperError(ui(f"Could not determine the novel's title: {base}", f"Не удалось определить название романа: {base}"))
             print(title)
-            output = output or Path(default_filename(title, start, end, url if from_chapter else None))
+            output = output or EPUB_DIRECTORY / default_filename(title, start, end, url if from_chapter else None)
+            if output.parent.resolve() == EPUB_DIRECTORY:
+                EPUB_DIRECTORY.mkdir(exist_ok=True)
             if output.exists():
                 raise ScraperError(ui(f"File already exists. Choose another path: {output.resolve()}", f"Файл уже существует. Выберите другой путь: {output.resolve()}"))
             if not output.parent.is_dir():
@@ -960,7 +967,13 @@ def main(argv=None):
                     intro = make_page("Введение" if language == "ru" else "Introduction", "intro.xhtml", content, language)
                     book.add_item(intro)
                     reading_order.append(intro)
-            progress = progress or output.with_name(output.name + PROGRESS_SUFFIX)
+            if progress is None:
+                progress = output.with_name(output.name + PROGRESS_SUFFIX)
+                if args.output is None and not progress.exists():
+                    legacy_folder = selected.parent if after_epub else Path.cwd()
+                    legacy_progress = legacy_folder / progress.name
+                    if legacy_progress.is_file():
+                        progress = legacy_progress
             with closing(sqlite3.connect(progress, isolation_level=None)) as database:
                 latest = prepare_progress(database, selection, latest)
                 last_chapter = download_chapters(database, site, first, novel_id, start, end, latest, first_page, base)

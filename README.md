@@ -29,7 +29,7 @@ python main.py
 ```
 Use `--lang en` or `--lang ru` to skip the language prompt. The terminal language is independent of the site's language.
 
-A novel URL downloads the whole book. A chapter URL starts with that chapter and continues to the end. The EPUB is written to the current folder, with the starting chapter ID added to the filename for a chapter URL.
+A novel URL downloads the whole book. A chapter URL starts with that chapter and continues to the end. By default, EPUBs and new progress files are saved in the project's `epub/` folder, which is created automatically and ignored by Git. A chapter URL adds the starting chapter ID to the filename.
 
 On Windows, run `python main.py --save-login` and enter your credentials at the prompts. After a successful sign-in, the script saves them in Windows Credential Manager. Subsequent runs with `python main.py` reuse the saved credentials for the selected site. Use `--save-login` again to update them. To remove a saved login, delete its entry (`Ranobes-Scraper:ranobes.net` or `Ranobes-Scraper:ranobes.com`) under Generic Credentials in Windows Credential Manager. Browser mode uses manual sign-in.
 
@@ -51,7 +51,7 @@ When downloading to the end, the script checks that it reached the latest chapte
 
 ### Browser checks and resuming
 
-Choose **Continue a book** (or **Продолжить книгу**) at startup. Select a file by number or paste its path.
+Choose **Continue a book** (or **Продолжить книгу**) at startup. The menu lists files in `epub/` and in the project and current folders, so you can select older saves by number or paste their path.
 
 - Entries marked **незавершённая загрузка** (unfinished download) show the first and last downloaded chapters. The script resumes from the saved checkpoint and includes the previously downloaded chapters. The progress file is removed once the EPUB is written successfully.
 - Selecting a finished EPUB starts at the chapter after the one recorded in the book and saves a separate continuation volume. For older EPUBs without a saved chapter URL, paste the Ranobes link to the last chapter in that EPUB when prompted.
